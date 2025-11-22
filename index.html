@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>Contra: High Jump Edition</title>
+    <style>
+        body {
+            background-color: #111;
+            color: #eee;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            margin: 0;
+            font-family: 'Courier New', Courier, monospace;
+            overflow: hidden;
+            user-select: none;
+        }
+        #game-container {
+            position: relative;
+            box-shadow: 0 0 30px rgba(0, 150, 255, 0.3);
+            border: 4px solid #333;
+        }
+        canvas {
+            background-color: #000;
+            display: block;
+            image-rendering: pixelated;
+        }
+        .scanlines {
+            position: absolute;
+            top: 0; left: 0; right: 0; bottom: 0;
+            background: linear-gradient(to bottom, rgba(255,255,255,0), rgba(255,255,255,0) 50%, rgba(0,0,0,0.2) 50%, rgba(0,0,0,0.2));
+            background-size: 100% 4px;
+            pointer-events: none;
+            z-index: 10;
+        }
+        #overlay {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.85);
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            z-index: 20;
+            cursor: pointer;
+            text-align: center;
+        }
+        h1 { margin: 0; font-size: 40px; color: #e74c3c; text-shadow: 4px 4px #000; letter-spacing: 5px; }
+        p { margin-top: 10px; font-size: 18px; color: #aaa; }
+        .blink { animation: blinker 0.8s step-end infinite; }
+        @keyframes blinker { 50% { opacity: 0; } }
+        .badge {
+            background: #f1c40f; color: #000; padding: 2px 8px; border-radius: 4px; font-weight: bold; font-size: 12px;
+            margin-top: 5px;
+        }
+    </style>
+</head>
+<body>
+
+<div id="game-container">
+    <canvas id="gameCanvas" width="800" height="450"></canvas>
+    <div class="scanlines"></div>
+    <div id="overlay">
+        <h1>CONTRA WEB</h1>
+        <span class="badge">UPDATED PHYSICS</span>
+        <p class="blink">▶ CLICK TO START</p>
+        <p style="font-size: 14px; margin-top: 30px;">Z: 跳跃 (支持二段跳) | X: 射击 | 方向键: 移动</p>
+    </div>
+</div>
+
+<script>
+/**
+ * 游戏引擎核心
+ */
+
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const overlay = document.getElementById('overlay');
+
+// --- 1. 音频系统 ---
+const AudioSys = {
+    ctx: null,
+    init: function() {
+        if (!this.ctx) {
+            this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+    },
+    playTone: function(freq, type, duration, vol=0.1) {
+        if (!this.ctx) return;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, this.ctx.currentTime);
+        gain.gain.setValueAtTime(vol, this.ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, this.ctx.currentTime + duration);
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        osc.start();
+        osc.stop(this.ctx.currentTime + duration);
+    },
+    playNoise: function(duration) {
+        if (!this.ctx) return;
+        const bufferSize = this.ctx.sampleRate * duration;
+        const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+        const data = buffer.getChannelData(0);
+        for (let i = 0; i < bufferSize; i++) {
+            data[i] = Math.random() * 2 - 1;
+        }
+        const noise = this.ctx.createBufferSource();
+        noise.buffer = buffer;
+        const gain = this.ctx.createGain();
+        gain.gain.setValueAtTime(0.15, this.ctx.currentTime); // 稍微降低音量
+        gain.gain.exponentialRampToValueAtTime(0.01, this.ctx.currentTime + duration);
+        noise.connect(gain);
+        gain.connect(this.ctx.destination);
+        noise.start();
+    },
+    shoot: function() { this.playTone(800, 'square', 0.1, 0.05); },
+    spreadShoot: function() { this.playTone(500, 'sawtooth', 0.12, 0.04); },
+    jump: function() { 
+        if (!this.ctx) return;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(200, this.ctx.currentTime);
+        osc.frequency.linearRampToValueAtTime(450, this.ctx.currentTime + 0.15);
+        gain.gain.setValueAtTime(0.1, this.ctx.currentTime);
+        gain.gain.linearRampToValueAtTime(0, this.ctx.currentTime + 0.15);
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        osc.start();
+        osc.stop(this.ctx.currentTime + 0.15);
+    },
+    explosion: function() { this.playNoise(0.3); }
+};
+
+// --- 2. 物理常量 (已修复) ---
+const GAME_WIDTH = 800;
+const GAME_HEIGHT = 450;
+// [修改] 增加重力使下落更有实感，大幅增加跳跃力度
+const GRAVITY = 0.6; 
+const WORLD_WIDTH = 5000; 
+
+let gameState = {
+    running: false,
+    camera: { x: 0, y: 0 },
+    keys: {},
+    score: 0,
+    frameCount: 0
+};
+
+// --- 3. 实体类 ---
+
+class Particle {
+    constructor(x, y, color) {
+        this.x = x; this.y = y;
+        this.vx = (Math.random() - 0.5) * 12;
+        this.vy = (Math.random() - 0.5) * 12;
+        this.life = 30;
+        this.color = color;
+    }
+    update() {
+        this.x += this.vx;
+        this.y += this.vy;
+        this.vy += 0.2; // 粒子受重力
+        this.life--;
+    }
+    draw(ctx) {
+        ctx.fillStyle = this.color;
+        ctx.globalAlpha = this.life / 30;
+        ctx.fillRect(this.x, this.y, 5, 5);
+        ctx.globalAlpha = 1.0;
+    }
+}
+
+class Bullet {
+    constructor(x, y, angle, speed, type) {
+        this.x = x; this.y = y;
+        this.vx = Math.cos(angle) * speed;
+        this.vy = Math.sin(angle) * speed;
+        this.r = 4;
+        this.type = type;
+        this.active = true;
+    }
+    update() {
+        this.x += this.vx;
+        this.y += this.vy;
+        if (this.x < gameState.camera.x - 50 || this.x > gameState.camera.x + GAME_WIDTH + 50 || this.y < 0 || this.y > GAME_HEIGHT) {
+            this.active = false;
+        }
+    }
+    draw(ctx) {
+        ctx.fillStyle = this.type === 's' ? '#e74c3c' : '#f1c40f';
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, this.type === 's' ? 6 : 4, 0, Math.PI*2);
+        ctx.fill();
+    }
+}
+
+class Player {
+    constructor() {
+        this.w = 24;
+        this.h = 54;
+        this.x = 100;
+        this.y = 100;
+        this.vx = 0;
+        this.vy = 0;
+        this.speed = 4.5; // [修改] 稍微加快一点跑动速度
+        // [修改] 跳跃力度大幅增强，可以跳过大约 200px 高度
+        this.jumpPower = 16; 
+        this.grounded = false;
+        this.facingRight = true;
+        this.isMoving = false;
+        this.lastShot = 0;
+        
+        // 二段跳逻辑
+        this.canDoubleJump = false;
+        this.jumpCount = 0;
+    }
+
+    update(platforms) {
+        // 水平移动
+        this.isMoving = false;
+        if (gameState.keys['ArrowRight']) {
+            this.vx = this.speed;
+            this.facingRight = true;
+            this.isMoving = true;
+        } else if (gameState.keys['ArrowLeft']) {
+            this.vx = -this.speed;
+            this.facingRight = false;
+            this.isMoving = true;
+        } else {
+            this.vx = 0;
+        }
+
+        // 物理
+        this.vy += GRAVITY;
+        this.x += this.vx;
+        this.y += this.vy;
+
+        // 边界
+        if (this.x < 0) this.x = 0;
+        if (this.x > WORLD_WIDTH - this.w) this.x = WORLD_WIDTH - this.w;
+
+        // 平台碰撞
+        this.grounded = false;
+        for (let p of platforms) {
+            // 单向平台逻辑：只有下落时，且脚底接触平台顶部
+            if (this.vy >= 0 && 
+                this.y + this.h >= p.y && 
+                this.y + this.h <= p.y + p.h + 15 && // 增加一点判定容错
+                this.x + this.w > p.x + 5 && // 收缩一点判定宽度，防止挂在边缘
+                this.x < p.x + p.w - 5) {
+                    this.y = p.y - this.h;
+                    this.vy = 0;
+                    this.grounded = true;
+                    this.jumpCount = 0; // 重置跳跃计数
+            }
+        }
+
+        // 掉出屏幕逻辑
+        if (this.y > GAME_HEIGHT) {
+            // 简单的惩罚：掉血或重置位置
+            this.y = 0;
+            this.x = gameState.camera.x + 100;
+            this.vy = 0;
+        }
+    }
+
+    jump() {
+        // 地面起跳
+        if (this.grounded) {
+            this.vy = -this.jumpPower;
+            this.grounded = false;
+            this.jumpCount = 1;
+            AudioSys.jump();
+        } 
+        // 空中二段跳 (新增功能)
+        else if (this.jumpCount < 2) {
+            this.vy = -this.jumpPower * 0.85; // 二段跳稍微低一点点
+            this.jumpCount = 2;
+            AudioSys.jump();
+            // 产生一点特效
+            for(let i=0; i<5; i++) particles.push(new Particle(this.x + 10, this.y + 50, '#fff'));
+        }
+    }
+
+    shoot() {
+        const now = Date.now();
+        if (now - this.lastShot < 150) return;
+        this.lastShot = now;
+
+        AudioSys.spreadShoot();
+        let baseAngle = 0;
+        if (!this.facingRight) baseAngle = Math.PI;
+
+        // 经典的散弹枪角度 (上中下)
+        let angles = [baseAngle - 0.3, baseAngle, baseAngle + 0.3];
+        
+        // 如果按住上键
+        if (gameState.keys['ArrowUp']) {
+            angles = [-Math.PI/2 - 0.3, -Math.PI/2, -Math.PI/2 + 0.3];
+        }
+
+        angles.forEach(a => {
+            bullets.push(new Bullet(
+                this.x + 12,
+                this.y + 15,
+                a,
+                9,
+                's'
+            ));
+        });
+    }
+
+    draw(ctx) {
+        ctx.save();
+        ctx.translate(this.x, this.y);
+        
+        if (!this.facingRight) {
+            ctx.translate(this.w, 0);
+            ctx.scale(-1, 1);
+        }
+
+        // 翻滚动画 (二段跳时)
+        if (!this.grounded && this.jumpCount === 2) {
+             ctx.translate(12, 27);
+             ctx.rotate((Date.now() / 100) * 10);
+             ctx.translate(-12, -27);
+        }
+
+        // 绘制比尔 (像素块拼接)
+        // 腿动作
+        let legCycle = Math.sin(Date.now() / 40);
+        let legL = this.grounded && this.isMoving ? legCycle * 6 : 0;
+        let legR = this.grounded && this.isMoving ? -legCycle * 6 : 0;
+
+        // 1. 裤子 (蓝)
+        ctx.fillStyle = '#3498db';
+        ctx.fillRect(4, 30, 7, 24 + legL); 
+        ctx.fillRect(13, 30, 7, 24 + legR);
+
+        // 2. 皮肤
+        ctx.fillStyle = '#f1c40f';
+        ctx.fillRect(4, 10, 16, 20); // 身
+        ctx.fillRect(6, 0, 12, 10); // 头
+
+        // 3. 装备 (红)
+        ctx.fillStyle = '#e74c3c'; 
+        ctx.fillRect(4, 26, 16, 4); // 腰带
+        ctx.fillRect(4, 0, 16, 4); // 头带
+        // 飘带
+        if (this.isMoving || !this.grounded) {
+             ctx.fillRect(-6, 2 + Math.sin(Date.now()/50)*2, 10, 3);
+        }
+
+        // 4. 枪
+        ctx.fillStyle = '#7f8c8d';
+        if (gameState.keys['ArrowUp']) {
+            // 向上举枪
+            ctx.fillRect(14, -10, 6, 20);
+        } else {
+            ctx.fillRect(10, 18, 22, 6);
+            ctx.fillStyle = '#2c3e50';
+            ctx.fillRect(8, 20, 8, 6);
+        }
+
+        ctx.restore();
+    }
+}
+
+class Enemy {
+    constructor(x, y) {
+        this.x = x; this.y = y;
+        this.w = 24; this.h = 54;
+        this.active = true;
+        this.vx = -1.5;
+        this.startY = y;
+    }
+    update() {
+        if (this.x > gameState.camera.x - 50 && this.x < gameState.camera.x + GAME_WIDTH + 50) {
+            this.x += this.vx;
+            // 简单的巡逻
+            if (this.x < gameState.camera.x) this.vx = 1.5; // 简单的回头
+        }
+    }
+    draw(ctx) {
+        ctx.save();
+        ctx.translate(this.x, this.y);
+        let legOffset = Math.sin(Date.now() / 60) * 5;
+        ctx.fillStyle = '#c0392b'; // 红裤
+        ctx.fillRect(4, 30, 6, 24 + legOffset); 
+        ctx.fillRect(14, 30, 6, 24 - legOffset);
+        ctx.fillStyle = '#27ae60'; // 绿衣
+        ctx.fillRect(4, 10, 16, 20);
+        ctx.fillStyle = '#f1c40f';
+        ctx.fillRect(6, 0, 12, 10);
+        ctx.fillStyle = '#145a32'; // 绿盔
+        ctx.fillRect(4, -2, 16, 6);
+        ctx.restore();
+    }
+}
+
+// --- 4. 关卡数据 ---
+let platforms = [];
+let enemies = [];
+let bullets = [];
+let particles = [];
+const player = new Player();
+
+function initLevel() {
+    platforms = [];
+    enemies = [];
+    bullets = [];
+    particles = [];
+
+    // 地面层
+    platforms.push({x: 0, y: 400, w: 1000, h: 50});
+    
+    // 生成层级明确的平台，确保可跳跃
+    // [修改] 平台高度逻辑，确保每个台阶都在 JumpPower 可达范围内 (约200px)
+    // 地面是 y=400. 
+    // 低平台 y=280 (差120)
+    // 高平台 y=160 (差120)
+    
+    let currentX = 300;
+    
+    for (let i = 0; i < 30; i++) {
+        // 随机生成平台类型：低、中、高
+        let type = Math.floor(Math.random() * 3); 
+        let yPos = 400;
+        
+        if (type === 0) yPos = 280; // 低
+        if (type === 1) yPos = 160; // 高
+        if (type === 2) yPos = 400; // 地面
+
+        // 平台宽度
+        let pW = 120 + Math.random() * 100;
+        
+        platforms.push({x: currentX, y: yPos, w: pW, h: 20});
+        
+        // 在平台上放敌人
+        if (Math.random() > 0.4) {
+            enemies.push(new Enemy(currentX + pW/2, yPos - 54));
+        }
+
+        // 间距：保证跳得过去
+        currentX += pW + 50 + Math.random() * 100;
+    }
+
+    // 终点地面
+    platforms.push({x: currentX, y: 400, w: 1000, h: 50});
+}
+
+// --- 5. 循环 ---
+
+function update() {
+    if (!gameState.running) return;
+
+    // 射击
+    if (gameState.keys['KeyX']) player.shoot();
+    
+    // [修改] 跳跃检测改为按键按下瞬间触发（防连发）
+    // 在 keydown 事件中处理跳跃，update 中只处理物理
+
+    player.update(platforms);
+
+    // 摄像机平滑跟随
+    let targetCamX = player.x - GAME_WIDTH * 0.3;
+    // 限制摄像机
+    if (targetCamX < 0) targetCamX = 0;
+    if (targetCamX > WORLD_WIDTH - GAME_WIDTH) targetCamX = WORLD_WIDTH - GAME_WIDTH;
+    
+    gameState.camera.x += (targetCamX - gameState.camera.x) * 0.15;
+
+    // 子弹
+    for (let i = bullets.length - 1; i >= 0; i--) {
+        let b = bullets[i];
+        b.update();
+        if (!b.active) { bullets.splice(i, 1); continue; }
+        
+        for (let j = enemies.length - 1; j >= 0; j--) {
+            let e = enemies[j];
+            if (e.active && 
+                b.x > e.x && b.x < e.x + e.w &&
+                b.y > e.y && b.y < e.y + e.h) {
+                    e.active = false;
+                    b.active = false;
+                    gameState.score += 100;
+                    AudioSys.explosion();
+                    for(let k=0; k<12; k++) particles.push(new Particle(e.x+12, e.y+25, '#e74c3c'));
+                    break;
+            }
+        }
+    }
+
+    // 敌人
+    for (let i = enemies.length - 1; i >= 0; i--) {
+        let e = enemies[i];
+        if (!e.active) { enemies.splice(i, 1); continue; }
+        e.update();
+    }
+
+    // 粒子
+    for (let i = particles.length - 1; i >= 0; i--) {
+        particles[i].update();
+        if (particles[i].life <= 0) particles.splice(i, 1);
+    }
+}
+
+function draw() {
+    // 背景
+    ctx.fillStyle = '#202020';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    
+    // 装饰性背景格子
+    ctx.strokeStyle = '#333';
+    ctx.lineWidth = 2;
+    let gridOffset = -gameState.camera.x * 0.5; // 视差
+    ctx.beginPath();
+    for (let i = gridOffset % 100; i < GAME_WIDTH; i+=100) {
+        ctx.moveTo(i, 0); ctx.lineTo(i, GAME_HEIGHT);
+    }
+    ctx.stroke();
+
+    ctx.save();
+    ctx.translate(-gameState.camera.x, 0);
+
+    // 平台
+    platforms.forEach(p => {
+        // 3D立体感
+        ctx.fillStyle = '#555';
+        ctx.fillRect(p.x, p.y, p.w, p.h); // 正面
+        ctx.fillStyle = '#333'; 
+        ctx.fillRect(p.x + 10, p.y + 10, p.w - 10, p.h - 10); // 阴影
+        ctx.fillStyle = '#888'; 
+        ctx.fillRect(p.x, p.y, p.w, 4); // 高光顶
+        
+        // 科技感纹理
+        ctx.fillStyle = '#000';
+        if (p.w > 50) {
+            ctx.fillRect(p.x + 20, p.y + 8, 10, 4);
+            ctx.fillRect(p.x + p.w - 30, p.y + 8, 10, 4);
+        }
+    });
+
+    enemies.forEach(e => e.draw(ctx));
+    player.draw(ctx);
+    bullets.forEach(b => b.draw(ctx));
+    particles.forEach(p => p.draw(ctx));
+
+    ctx.restore();
+
+    // UI
+    ctx.fillStyle = '#fff';
+    ctx.font = "bold 20px Arial";
+    ctx.shadowColor = "#000"; ctx.shadowBlur = 2;
+    ctx.fillText(`SCORE: ${gameState.score}`, 20, 30);
+    ctx.fillStyle = '#f1c40f';
+    ctx.fillText("WEAPON: S", 20, 55);
+}
+
+function loop() {
+    update();
+    draw();
+    requestAnimationFrame(loop);
+}
+
+// --- 事件 ---
+window.addEventListener('keydown', e => {
+    // 防止按住键连跳
+    if (e.code === 'KeyZ' && !gameState.keys[e.code]) {
+        if (gameState.running) player.jump();
+    }
+    gameState.keys[e.code] = true;
+});
+
+window.addEventListener('keyup', e => gameState.keys[e.code] = false);
+
+overlay.addEventListener('click', () => {
+    overlay.style.display = 'none';
+    gameState.running = true;
+    AudioSys.init();
+    initLevel();
+    loop();
+});
+
+</script>
+</body>
+</html>
